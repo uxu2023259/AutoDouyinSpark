@@ -1,3 +1,8 @@
+param(
+  [string]$Version,
+  [switch]$SkipTests
+)
+
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Console]::OutputEncoding
@@ -240,7 +245,10 @@ if (Test-Path -LiteralPath $pluginDir) {
   New-Item -ItemType Directory -Path $pluginDir | Out-Null
 }
 
-$nextVersion = Get-NextVersion
+$nextVersion = if ([string]::IsNullOrWhiteSpace($Version)) { Get-NextVersion } else { $Version.Trim() }
+if ($nextVersion -notmatch '^\d+\.\d+\.\d+$') {
+  throw "Version must use MAJOR.MINOR.PATCH form. Found: $nextVersion"
+}
 Write-Host "准备构建无人值守程序，版本：$nextVersion"
 Set-JsonVersion -Path $versionFile -Version $nextVersion
 Set-PluginYamlVersion -Path $pluginYaml -Version $nextVersion
@@ -249,7 +257,12 @@ Assert-VersionSync -Version $nextVersion
 
 New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
 Write-Host "正在执行 Maven 测试和打包..."
-& mvn -DskipTests=false package
+if ($SkipTests) {
+  Write-Host "跳过测试，仅构建发布产物。"
+  & mvn '-Dmaven.test.skip=true' package
+} else {
+  & mvn -DskipTests=false package
+}
 if ($LASTEXITCODE -ne 0) {
   throw "Maven 测试或打包失败"
 }
