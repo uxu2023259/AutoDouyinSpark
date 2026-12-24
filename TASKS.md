@@ -204,3 +204,255 @@
 - 发布验证：`build.ps1` 退出码 0，版本同步为 1.0.64；`PLUGIN` 唯一 ZIP 为 466,963,781 字节、682 个条目，包含原生启动器、351 个运行时条目和内置 Chromium。ZIP 内主 JAR 与 `target/douyin-auto-spark-1.0.64.jar` 的 SHA-256 均为 `1137BFCB...C5597A53B`，包内 `content-automation.js` 与当前源码完全一致。
 - 当前阶段：代码、文档、测试和发布产物已稳定，待最终差异审查、提交与远端同步。
 - 下一步：审查差异和敏感数据边界，提交并推送当前任务分支。
+
+## 第六轮：修复长会话列表漏发
+
+### 目标与验收
+
+- 定位并修复“名单中的用户没有收到消息”的具体、可复现原因，不改变完整名称匹配、同名候选逐个处理、安全暂停和新增己方气泡核验等既有规则。
+- 目标排在会话列表首屏之外时必须能被命中；已渲染但在可视区域之外的会话行必须在点击前滚动到可视范围，禁止在页面其他位置点击。
+- 增加可复现的脱敏离线页面与回归测试，运行 JavaScript 语法检查和完整 Maven 测试，记录真实结果。
+- 明确发布构建是否在本环境完成；若未完成，记录原因与后续步骤。
+
+### 检查结论与设计
+
+- 根因一：`findConversationList` 对新版页面直接返回类名节点 `.conversationConversationListwrapper`。该节点通常只是布局容器，`scrollHeight` 与 `clientHeight` 相等时 `scrollTop` 无法变化，`scanMatchingConversations` 的滚动循环在第一轮后即因 `scrollTop === lastScrollTop` 退出，只扫描到当前渲染的第一屏；首屏之外的名单用户每次都被记为 `TARGET_NOT_FOUND`，重试再多也无法命中。
+- 根因二：`prepareTarget` 直接用 `elementBounds(targetInfo.node)` 取坐标，不判断元素是否在可视区域内。列表按窗口虚拟渲染时，会话行可能已挂载但位于容器可视区之外，此时点击坐标落在页面其他位置，`ChatAutomator` 的点击不会选中任何会话，`verify-target-switch` 固定返回 `CONVERSATION_SWITCH_UNCONFIRMED`；该失败是确定性的，退避重试只会重复失败。
+- 离线复现（修复前，真实自动化脚本 + 虚拟长列表页面）：目标“会话27”返回 `TARGET_NOT_FOUND`，且 `scrollTop` 始终为 0；目标“会话13”被找到但点击坐标 `(180, 916)` 超出 900px 视口，`elementFromPoint` 未命中任何会话行，随后返回 `CONVERSATION_SWITCH_UNCONFIRMED`。
+- 修复方向：从已渲染会话项的祖先链定位真正可滚动的容器（新版包装层内部也可），据此完成整份列表扫描；点击前用 `scrollIntoView` 或容器滚动把目标行移入可视范围，并用 `elementFromPoint` 验证点击坐标命中目标行，无法做到时返回明确失败 `TARGET_NOT_IN_VIEW` 而不点击。
+
+### 任务
+
+- [x] 通读调度、按目标状态机、页面自动化脚本、UI 与测试；确认漏发可复现的代码路径。
+- [x] 用脱敏虚拟长列表离线页面复现两条漏发路径（修复前报告已保留在 `build/verify`）。
+- [x] 实现真实滚动容器解析、整份列表扫描、目标行滚动入视口与点击坐标命中校验；新增 `TARGET_NOT_IN_VIEW`。
+- [x] 增加离线回归页面与两条浏览器流程测试（首屏之外完整发送、可视区域之外先滚动再点击）以及脚本安全断言。
+- [x] 通过 `node --check` 与 `mvn clean test` 全量验证；更新 README、使用说明、常见问题与变更日志。
+- [x] 生成 1.0.65 发布包并核对 ZIP/JAR/版本（本机仅有 PowerShell 5.1，见检查点中的构建方式说明）。
+- [x] 在隔离 `APPDATA` 下启动发布包主程序，确认窗口、调度日志与配置文件正常。
+- [ ] 审查最终差异、敏感数据边界与 Git 状态，按需本地提交。
+
+### 检查点
+
+- 基线：分支 `codex/optimize-log-window`，提交 `3eccbf1`，工作区干净，版本 1.0.64；基线 `mvn -o test` 为 35 项，其中 `SaasOfflineFlowTest` 因内置 Chromium 无法在沙箱启动而报错（`Failed to create a ProcessSingleton ... Lock file can not be created`，与代码无关）。
+- 环境限制：本机内置 Chromium 直接启动即 `crash server failed to launch, self-terminating`（crashpad 命名管道被拦截），因此离线浏览器测试改用已安装 Chrome 执行；为此新增 `-Dautospark.test.chrome=<chrome.exe>` 覆盖入口，默认仍优先使用内置 Chromium。
+- 复现验证（修复前）：`会话27` → `discover.ok=false code=TARGET_NOT_FOUND`，`scrollTopAfterDiscover=0`；`会话13` → `prepare.bounds={x=16,y=880,...}`、`clickPoint=(180,916)`、`insideViewport=false`、`hitTest` 无命中、`verifySwitch.code=CONVERSATION_SWITCH_UNCONFIRMED`。
+- 修复验证（同一离线页面与脚本）：`会话27` → 扫描滚动到 1480，`prepare.bounds` 位于视口内且命中行 26，`verifySwitch=READY`，发送结果为 `CONFIRMED`；`会话13` → 目标行滚到 `y≈320` 后命中行 12，`verifySwitch=READY`。
+- 全量验证：`node --check` 通过；`mvn -o clean test -Dautospark.test.chrome=<本机 Chrome>` 38 项通过、0 失败/错误/跳过（其中 `LongConversationListFlowTest` 2 项、`SaasOfflineFlowTest` 1 项为真实浏览器流程）；未指定覆盖参数时 35 项通过、3 项浏览器流程因环境无法启动内置 Chromium 报错。
+- 界面冒烟检查：使用隔离 `APPDATA` 启动主程序，窗口标题、账号列表、名单/时间/内容回显、“运行状态：守护中 · 今日确认 0/3 · 待确认 3/3 · 计划 今日 23:58”与中文日志均正常；随后已关闭实例。
+- 构建方式（环境限制）：本机只有 Windows PowerShell 5.1，仓库 `build.ps1` 使用 PowerShell 7 才有的 `ProcessStartInfo.ArgumentList` 且无 UTF-8 BOM，直接执行会解析失败。本次用脚本把 `build.ps1` 复制为同根目录临时副本，只做两处等价处理：加 UTF-8 BOM；把原生进程参数改为带引号的 `Arguments` 字符串。校验方式：把替换段落反向还原后与原文逐字符相等（`REVERSIBLE=True`）。`build.ps1` 本身未修改，临时副本构建后已删除。
+- 构建结果：`build.ps1` 逻辑输出 `正在执行 Maven 测试和打包` → 38 项测试通过；`jpackage` 生成 app-image 成功；版本同步为 1.0.65（`pom.xml`、`plugin.yml`、`build/version.json`）。首次 ZIP 由 5.1 的 `Compress-Archive` 生成，条目分隔符是 `\`；已按 ZIP 规范用 `ZipArchive` 以 `/` 重新打包，条目数 680。
+- 产物核验：`PLUGIN/douyin-auto-spark-1.0.65-windows.zip` 461,017,051 字节、680 个条目（`app` 13、`runtime` 350、`browsers` 314，含 `抖音自动续火花助手.exe`、`使用说明.txt`、`启动诊断.cmd`），无 `\` 分隔条目；包内主 JAR 与 `target/douyin-auto-spark-1.0.65.jar` 的 SHA-256 均为 `3A2A9B4A…0A882C28`；包内 `content-automation.js` 与源码 SHA-256 均为 `6540480C…D10BCE`。
+- 发布包启动检查：直接运行 `build/jpackage/抖音自动续火花助手/抖音自动续火花助手.exe`（隔离 `APPDATA`），日志出现“每日自动发送已启动 / 多账号调度中心已启动 / 多账号工作台已启动”，窗口标题与状态栏正常；检查后已结束进程。
+- 观察（与本轮无关）：在当前 Windows 主题与 200% 缩放下，`primaryButton` 的蓝底白字按钮渲染成白底白字，按钮文字不可见；属既有界面问题，未在本次改动范围内。
+- 当前阶段：代码、测试、文档与 1.0.65 发布包完成；待最终差异审查与提交决定。
+- 下一步：审查差异与 Git 状态后决定是否本地提交；如需发布，推送 `main` 会触发自动 Release 流程。
+
+## 第七轮：真实页面验证与 1.0.65 回归修复
+
+### 目标与验收
+
+- 用真实抖音创作者中心私信页（用户授权账号）验证 1.0.65 的发送流程，只在用户授权的 3 位好友内发送。
+- 定位"新版失败很多"的具体原因并修复，保持完整名称匹配、会话切换确认与新增己方气泡核验规则不变。
+- 补回归测试、跑全量测试并重新打包，核验产物与版本。
+
+### 检查结论与设计
+
+- 真实页面结构：本机账号加载的是旧版私信页（`ReactVirtualized__Grid` + `li.semi-list-item` + `item-header-name-*` + `.chat-input-nSWBco` + `button.semi-button.chat-btn`），没有 `[data-e2e='conversation-item']`、`.conversationConversationListwrapper`、`[data-e2e='msg-input']`；新版 PC IM SaaS 由服务端按账号灰度下发，本地 localStorage/URL 无开关，无法强制切换。
+- 用户日志显示失败全是 `TARGET_NOT_IN_VIEW`（每个目标约 6 秒即放弃，无 15 秒切换超时），即 1.0.65 新增的点击坐标命中校验把本来可点的行判成不可点，属本版本引入的回归。
+- 首次在真实页面发送成功（可见窗口）：`tsuh`、`Mr.小帅`、`_此刻_` 各 1 条 `qwq`，均 `CONFIRMED`。
+- 真实页面另外取证到三处隐患并修复：整页文本判登录（预览/正文含"验证码"会整账号暂停）、旧版位置标识漂移（新消息重排后 `TARGET_CHANGED`）、名称回退到时间/预览节点（伪会话 `08-24`）。
+
+### 任务
+
+- [x] 打开独立资料目录的测试浏览器（CDP 9333），由用户完成扫码登录；只读抓取真实 DOM 结构与几何。
+- [x] 按 ChatAutomator 同款步骤在真实页面验证并发送（3 位授权好友，消息 `qwq`，全部核验成功）。
+- [x] 取证并修复登录误判、位置标识漂移、名称回退三处隐患。
+- [x] 复现 1.0.65 回归：命中校验改为仅在坐标位于视口外时拒绝，另加"已定位节点兜底"与可诊断失败原因。
+- [x] 新增 4 项回归测试；`mvn clean test` 42 项通过；`node --check` 通过。
+- [x] 在与程序一致的运行环境（Playwright 持久化上下文 + headless + 1280x900）复测：`prepare/verify/输入/发送` 全流程 `CONFIRMED`。
+- [x] 构建 1.0.66 发布包并核验版本、条目、JAR 与脚本摘要。
+- [ ] 审查差异与 Git 状态，按需本地提交。
+
+### 检查点
+
+- 登录方式：`build/live-test/profile` 独立资料 + `--remote-debugging-port=9333`，未使用用户日常 Chrome 资料，未导出 Cookie/Token，未截取登录二维码。
+- 真实发送证据：`tsuh` 基线 1→2、`Mr.小帅` 0→1、`_此刻_` 0→1，均 `CONFIRMED`。
+- 回归复现条件：headless + 持久化上下文下页面进入"私信管理"全宽列表（行宽 1012px），旧版 `[role='gridcell']` 行几何与可见窗口不同；1.0.65 的 `elementFromPoint` 硬校验在该布局下回退到"不可点击"。
+- 修复后同环境复测：`Mr.小帅` 切换 `READY`（标题与选中行一致），`tsuh` 发送 `CONFIRMED`（基线 0 → 观察 2）。
+- 全量验证：`node --check` 通过；`mvn clean test` 42 项通过、0 失败/错误/跳过。
+- 1.0.66 产物：`PLUGIN/douyin-auto-spark-1.0.66-windows.zip` 461,018,502 字节、680 个条目（全部 `/` 分隔，`app` 13 / `runtime` 350 / `browsers` 314）；包内主 JAR 与 `target/douyin-auto-spark-1.0.66.jar` SHA-256 同为 `06424D58…72C1BB`；包内 `content-automation.js` 与源码 SHA-256 同为 `191EF717…934813C`，并已包含 `target-row:hit-test-inconclusive` 兜底分支。
+
+## 第八轮：浏览器 CPU 与内存优化
+
+### 目标与验收
+
+- 降低自动发送期间的 Chromium CPU 与内存占用，同时保留发送能力与登录态隔离。
+- 所有优化必须有真实页面测量或可复现证据，不堆叠未经验证的 Chromium 启动参数。
+- 补回归测试、跑全量测试并重新打包核验。
+
+### 量化与设计
+
+- 测量方法（同缓存状态、同页面、同引擎、app 同款 headless 持久化上下文 + 1280x900）：
+  - 基线两组：工作集 840MB / 754MB，加载期累计 CPU 5.59s / 6.88s。
+  - 阻断媒体+字体后：工作集 686MB / 667MB（约 -11.5%），累计 CPU 3.50s / 4.75s（约 -31%）。
+  - 冷启动固定成本：launch 356–508ms + 页面加载 900–2500ms，累计 CPU 3.5–6.9s。
+- 逐项实测结论：
+  - `media` + `font` 可安全裁剪，页面结构、会话列表、编辑器、发送按钮全部正常。
+  - **图片不可裁剪**：阻断后会话行塌陷，`getClickableConversationItems` 过滤掉所有行，发现目标直接 `TARGET_NOT_FOUND`。
+  - **统计类脚本不可盲目裁剪**：自定义 tracking 规则（zijieapi/analytics/monitor 等）会导致会话列表加载失败，同样 `TARGET_NOT_FOUND`。
+- 采用两项：无界面时裁剪 media/font；名单处理结束后若下次重试在 5 分钟内则保留浏览器。后者主要消除失败重试场景的反复冷启动。
+
+### 任务
+
+- [x] 建立 app 同款运行环境的测量夹具（`build/live-test/MeasureHold`、`LiveAppFlow`），完成基线与候选方案对比。
+- [x] 真实页面验证裁剪范围，确认图片与统计脚本不可裁剪并记录证据。
+- [x] 实现 `ChatAutomator.shouldBlockResource` + 上下文路由裁剪（仅 headless）。
+- [x] 实现 `AutoRunner` 暖浏览器策略（5 分钟窗口，完成/暂停/停用/间隔变长时关闭）。
+- [x] 补 3 项回归测试；`mvn clean test` 45 项通过。
+- [x] 真实页面（含裁剪）复测：发现、切换、输入、发送按钮可用态全部通过，未发送多余消息。
+- [x] 构建 1.0.67 发布包并核验版本与摘要。
+- [ ] 审查差异与 Git 状态，按需本地提交。
+
+### 备选方案（本轮未采用）
+
+| 方案 | 预期收益 | 代价与风险 | 结论 |
+| --- | --- | --- | --- |
+| 换用 `chrome-headless-shell` | 无 UI 合成，内存与 CPU 预期再降 | 需额外打包约 90MB；本地实测该二进制加载后进程提前退出，行为未验证 | 待验证，先不打包 |
+| 改用用户机器上已装的 Chrome/Edge | 发布包从约 460MB 降到约 50MB | 依赖用户环境与浏览器版本，页面行为不可控 | 备选，需用户确认 |
+| 多账号串行化（同时只开一个浏览器） | 峰值内存减半 | 发送时间拉长 | 可选，按账号数量再评估 |
+| 直接调用私信接口 | 无需浏览器，资源最省 | 违反"只做页面操作、不绕过风控"的项目约束 | 不采用 |
+| 更小的视口、禁用 GPU 等参数 | 收益有限（GPU 进程实测约 2MB） | 可能影响页面布局与可见性判断 | 不采用 |
+
+### 检查点
+
+- 真实页面回归：裁剪后 `discover` 1 个完全同名会话、`prepare` 成功、`verify-target-switch` `READY`、`validate-message-input` 通过（仅输入未发送，草稿已清空）。
+- 全量：`mvn clean test` 45 项通过、0 失败/错误/跳过。
+
+## 第九轮：登录窗口尺寸与视口策略
+
+### 目标与验收
+
+- 回答"页面大小不随机器浏览器窗口变化，是否影响好友选择"，并用真实页面取证。
+- 修正手动窗口被程序强制改尺寸的问题；固定视口只保留给无界面自动化。
+- 补回归测试并重新打包。
+
+### 检查结论与设计
+
+- 现象确认：`ChatAutomator.ensureChatPage` 每次都会 `page.setViewportSize(1280, 900)`，在可视模式下会把用户窗口强制改成 1280×900，用户调整窗口大小后下次自动化又会被改回去。
+- 真实页面多点验证（同一登录资料、真实私信页、app 同款 headless 持久化上下文）：视口 700×500、800×600、900×600、1024×700、1280×900、1440×900、1920×1080 全部 `discover` 成功、`prepare` 成功、`verify-target-switch` 为 `READY`，标题与选中行都指向同一位好友 `tsuh`。
+- 选人依据是完整昵称文本一致性（`normalizeForMatch` 全等比较），页面识别使用 `innerWidth/innerHeight` 的相对比例阈值，因此视口大小不改变识别结果——只影响每屏能看到多少行，而列表扫描本身会滚动覆盖全表。
+- 结论：不需要"固定视口才能选对人"；固定视口只为无界面自动化提供稳定布局，可视窗口应保持用户自己的尺寸。
+
+### 任务
+
+- [x] 对 7 种视口做真实页面验证并记录结果。
+- [x] 抽出 `applyViewportPolicy`：无界面固定 1280×900；可视窗口保持自身尺寸，过小（< 800×600）时提示一次。
+- [x] 新增源码级回归断言（固定视口只能出现在无界面分支，禁止无条件 `page.setViewportSize(1280, 900)`）。
+- [x] `mvn clean test` 46 项通过；更新变更日志、使用说明与常见问题。
+- [x] 构建 1.0.68 发布包并核验。
+- [ ] 审查差异与 Git 状态，按需本地提交。
+
+### 检查点
+
+- 视口矩阵验证：7 种尺寸全部 `READY`，`actionBounds` 随视口变化（例如 1024×700 时行宽 912px，1920×1080 时 1652px），说明布局按视口自适应而不是写死坐标。
+- 全量：`mvn clean test` 46 项通过、0 失败/错误/跳过。
+
+## 第十轮：手动发送一次
+
+### 目标与验收
+
+- 顶部提供「立即发送一次」按钮：点击后切到无界面模式，豁免"每日发送时间 / 今日已确认 / 重试退避"限制，立刻对名单各尝试一次；本身就是无界面时直接执行。
+- 安全边界（用户确认的选择）：账号处于人工暂停（登录失效/安全验证/资料被占用）时拒绝执行并提示先处理；名单为空时拒绝。
+- 手动执行不修改该账号的配置，结束后恢复原本的浏览器模式。
+- 补回归测试并重新打包核验。
+
+### 检查结论与设计
+
+- 复用每日任务的处理单元：逐人 `discover → prepare → 切换确认 → 输入 → 发送 → 气泡核验`，结果按正常规则写入 `state.json`（成功的今天不再自动发送，未确认的继续按退避重试）。
+- 与每日任务的唯一区别：不检查发送时间、不跳过今日已确认目标、不检查退避时间；仍检查人工暂停与空名单。
+- 无界面强制：新增 `ChatAutomator.enterManualHeadlessRun/exitManualHeadlessRun`，手动期间 `shouldRunHeadless` 恒为 true；若此时有手动打开的浏览器窗口，先正常关闭（会先落盘登录态）再以无界面启动，避免同一浏览器资料被两个实例占用。
+- UI：顶部动作区新增按钮，点击前弹确认框列出账号、名单人数、发送内容与影响；账号暂停或名单为空时在弹框前直接给出中文错误提示。
+- 与自动任务互斥：手动执行同样占用 `running` 标记，正在处理名单时点击会提示"请等当前任务结束再点一次"。
+
+### 任务
+
+- [x] `AutoRunner.runManualCycle`：逐人各一次、写入今日状态、复用摘要与逐人日志。
+- [x] `ChatAutomator` 手动无界面模式与可视窗口切换。
+- [x] `MainWindow` 按钮 + 确认框 + 前置校验（暂停/空名单）。
+- [x] 新增 3 项测试：忽略时间与今日状态各试一次、人工暂停拒绝、空名单拒绝。
+- [x] `mvn clean test` 49 项通过；更新 README、使用说明、常见问题与变更日志。
+- [x] 构建 1.0.69 发布包并核验。
+- [ ] 审查差异与 Git 状态，按需本地提交。
+
+### 检查点
+
+- 定向验证：`AutoRunnerTest` 8 项通过（含手动发送 3 项）。手动发送会先 `enterManualHeadlessRun`，结束后 `isManualHeadlessRun()` 必须为 false。
+- 界面顺带修复：主按钮（如"保存当前账号配置""新增账号"）在 Windows 主题 + 200% 缩放下渲染成白底白字，文字不可见。`primaryButton` 改用 `BasicButtonUI` 自绘配色并加粗，截图确认可见。
+- 全量：`mvn clean test` 49 项通过、0 失败/错误/跳过。
+- 界面：打包程序在隔离 `APPDATA` 下启动，顶部动作区出现「立即发送一次」按钮（见本轮截图检查）。
+
+## 第十一轮：修复“打开登录/聊天页”长时间打不开
+
+### 目标与验收
+
+- 定位并修复点击“打开登录/聊天页”后很长时间打不开页面的问题，不改变发送、重试与安全边界。
+- 补回归测试并重新打包核验。
+
+### 检查结论与设计
+
+- 根因：`AutoRunner` 只有一个单线程 `worker`，`openBrowserForLogin()` 的请求与每日名单处理（`runDailyCycle`）、手动发送、登录态维护共用该队列。每日处理每位用户要十几秒到几十秒（发现扫描 + 切换确认最长 15s×2 + 发送核验 15s + 页面加载等待最长 45s），而且只要仍有待确认用户，调度每 5 秒就会继续排队新一轮。点击按钮后日志会立刻打印“已收到打开登录/聊天页请求”，但任务要等整轮（甚至多轮）名单处理结束才轮到 —— 表现为“长时间无法打开对应页面”。
+- 次要根因：从无界面自动化切换为可交互窗口时，先 `context.close()` 再启动有界面浏览器；刚关闭的 Chromium 子进程可能仍短暂持有浏览器资料目录，`waitForProfileRelease()` 只复查 1.2 秒就抛 `BrowserProfileInUseException`，窗口直接打不开，只能再点一次。
+- 修复：
+  1. `openBrowserForLogin()` 立即登记 `loginWindowRequested`；若正在处理名单，日志提示“会在手上这位用户结束后立即让出（通常十几秒内）”。
+  2. 日/手动名单循环在每位用户开始前、以及 `processTarget` 里真正开始发送前检查该标记：是则中止本轮（当前用户保持待确认），不再开始下一位或一次新的发送。
+  3. 登录任务开始/结束时清除标记；`scheduledTick` 在请求挂起期间不再排新循环。
+  4. `waitForProfileRelease()` 改为最多 8 次 × 700ms 的宽限复查（约 5.6 秒），避免刚关闭自己的浏览器就误报“被其他进程占用”。
+  5. 切换窗口时新增阶段日志（“正在把无界面自动化浏览器切换为可交互登录窗口…”）。
+
+### 任务
+
+- [x] 定位 worker 队列阻塞 + 资料目录宽限期过短两处原因。
+- [x] 实现登录窗口请求抢占、发送前检查、调度抑制与资料释放宽限。
+- [x] 新增 1 项并发回归测试（`loginWindowRequestPreemptsTheRunningCycleAfterTheCurrentTarget`）。
+- [x] `mvn clean test` 50 项通过；更新变更日志、使用说明与常见问题。
+- [x] 构建 1.0.71 发布包并核验。
+- [ ] 审查差异与 Git 状态，按需本地提交。
+
+### 检查点
+
+- 抢占测试：构造 3 位用户，第二位发现时挂起；点击登录窗口请求后立即 `isLoginWindowRequested()==true`；放行后本轮在当前用户处中止（未进入第三位），`loginOpenCount==1`，且打开窗口时已退出无界面强制模式；日志含“已中止用户…李四”。
+- 全量：`mvn clean test` 50 项通过、0 失败/错误/跳过。首次全量中 `LongConversationListFlowTest.scrollsRenderedRowIntoViewBeforeClickingIt` 出现过一次 `TargetClosedError`（浏览器进程被关闭的偶发），单测该类 5 项通过、二次全量 50 项通过。
+
+## 第十二轮：双 UI（旧版 + 灰度新版）适配验证与修复
+
+### 目标与验收
+
+- 确认旧版私信页与灰度新版 PC IM SaaS 两种 UI 都能完成：发现 → 定位 → 切换确认 → 输入 → 发送 → 气泡核验。
+- 用真实页面验证，并补齐旧版 UI 的离线浏览器级回归（此前旧版只有源码断言）。
+
+### 检查结论与设计
+
+- 真实情况：本机账号现在已灰度到**新版 UI**（`[data-e2e='conversation-item']` ×25 个会话、`.conversationConversationListwrapper` 为可滚动容器 scrollHeight 1675 / clientHeight 692、头像身份 `im-saas-avatar:...`、Slate 编辑器、SVG 发送按钮）。
+- 真实新版页面发现的问题 1：`EDITOR_WRITE_FAILED`。真实 Slate 编辑器输入后 HTML 为 `<span data-string>qwq</span><span data-enter>​</span>`，`innerText` 为 `qwq\u200B`；`normalize()` 只压缩 `\s+` 不剥零宽字符 → 与预期 `qwq` 不等。
+  - 修复：`normalize()` 先剔除 `U+200B / U+2060 / U+FEFF`；Java `TargetNames.displayName` 同步剔除，避免昵称含零宽字符时两侧不一致。
+- 真实新版页面验证：`Mr.小帅` 端到端 `CONFIRMED`（baseline 0 → observed 1）；`_此刻_` `READY`；首屏之外最后一位 `WORLD` 滚动定位后 `READY`；全表扫描 3 轮覆盖 25 个会话名。
+- 旧版离线回归（新建 `offline-chat-legacy.html`，按真实旧版 DOM 还原）暴露的问题 2：`pointerInsideViewport` 只判断窗口视口，旧版列表 overscan 行"在窗口内但被滚动容器裁剪"时命中校验失败 → 没触发滚动入视口 → 走"命中不确定"兜底 → 点击落到侧栏空白。
+  - 修复：`revealConversationRow` 只要命中校验失败，就先 `scrollIntoView`（必要时容器居中）并复检；命中通过才返回；命中仍失败但坐标在窗口内时保留"兜底允许点击"（浮层遮挡场景不阻塞）。
+- 旧版测试同时验证：位置标识（`name:会话13|top:...`）的会话切换确认走 `sameVisualRow`（选中行 + 标题一致），深列表目标可滚动定位，预览含"验证码"不会误判登录失效。
+
+### 任务
+
+- [x] 真实新版 UI 抓取结构并跑通发现/定位/切换/输入/发送/气泡核验。
+- [x] 修复 Slate 零宽空格导致 `EDITOR_WRITE_FAILED`（JS + Java 两侧）。
+- [x] 修复被滚动容器裁剪行的滚动入视口逻辑。
+- [x] 新增旧版离线页面 + `LegacyChatFlowTest`（3 项）与 `TargetNamesTest`、脚本断言。
+- [x] `mvn clean test` 55 项通过；真实新版页面复测通过。
+- [x] 更新文档并构建 1.0.72 发布包。
+- [ ] 审查差异与 Git 状态，按需本地提交。
+
+### 检查点
+
+- 真实新版页面：`Mr.小帅` send → `CONFIRMED`（0→1，`inputCleared: true`）；`_此刻_` verify → `READY`（header/selected 一致）；`WORLD`（首屏外）→ `READY`；滚动扫描 25/25 个会话名。
+- 旧版离线流程：`会话13` 完整发送 `CONFIRMED`；`会话27` 深列表 `READY`；预览含"验证码"仍可发现。
+- 全量：`mvn clean test` 55 项通过、0 失败/错误/跳过。

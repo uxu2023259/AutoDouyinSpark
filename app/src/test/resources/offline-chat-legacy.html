@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>旧版私信页面离线回归结构（按真实旧版 DOM 还原）</title>
+  <style>
+    html, body { width: 1280px; height: 900px; margin: 0; overflow: hidden; font-family: "Microsoft YaHei", sans-serif; }
+    .legacy-app { display: flex; width: 1280px; height: 900px; }
+    .legacy-sidebar { width: 360px; height: 900px; box-sizing: border-box; padding: 16px 0 0 20px; border-right: 1px solid #eee; }
+
+    /* 真实旧版：ReactVirtualized 网格是滚动容器，行（gridcell）绝对定位 */
+    .ReactVirtualized__Grid { width: 285px; height: 600px; overflow-y: auto; position: relative; }
+    .ReactVirtualized__Grid__innerScrollContainer { position: relative; width: 100%; }
+    .legacy-gridcell { position: absolute; left: 0; width: 285px; height: 105px; box-sizing: border-box; }
+    .semi-list-item { display: block; height: 105px; box-sizing: border-box; padding: 10px 6px; cursor: pointer; }
+    .semi-list-item.selected-legacy { background: #eef2ff; }
+    .semi-list-item-body { display: flex; }
+    .item-left-DQVRGQ { width: 48px; height: 48px; margin-right: 8px; }
+    .semi-avatar-img { width: 44px; height: 44px; }
+    .semi-list-item-body-main { flex: 1; min-width: 0; }
+    .item-header-gzp7wB { display: flex; justify-content: space-between; }
+    .item-header-name-eukBdz { font-size: 14px; }
+    .item-header-time-XtnnBd { font-size: 11px; color: #999; }
+    .item-content-BSDfEh { margin-top: 6px; font-size: 12px; color: #888; }
+
+    .legacy-chat { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
+    .box-header-bb4JnP { height: 64px; display: flex; align-items: center; padding: 0 20px; }
+    .box-header-name-z3_MyF { font-size: 18px; }
+    .chat-content { flex: 1; overflow-y: auto; padding: 10px 20px; }
+    .chat-ul-test { list-style: none; margin: 0; padding: 0; }
+    .chat-li-test { margin: 8px 0; }
+    .box-item-W0TV01 { display: flex; align-items: center; gap: 6px; }
+    .box-item-W0TV01.is-me-cb9NAa { justify-content: flex-end; }
+    .box-item-message-r0L2l6 { padding: 6px 10px; background: #f5f5f5; border-radius: 6px; }
+    .text-prz9K6 { margin: 0; font-size: 14px; white-space: pre-wrap; }
+
+    .chat-editor-X6QnIU { display: flex; align-items: flex-end; gap: 12px; padding: 12px 20px; border-top: 1px solid #eee; }
+    .chat-input-nSWBco { flex: 1; min-height: 72px; max-height: 120px; overflow-y: auto; border: 1px solid #ddd; padding: 8px 10px; outline: none; box-sizing: border-box; }
+    .chat-btn { width: 90px; height: 32px; }
+    .semi-button-disabled { opacity: .45; }
+  </style>
+</head>
+<body>
+  <main class="legacy-app">
+    <aside class="legacy-sidebar">
+      <div aria-label="grid" aria-readonly="true" class="ReactVirtualized__Grid ReactVirtualized__List" role="grid" tabindex="0" id="legacyGrid">
+        <div class="ReactVirtualized__Grid__innerScrollContainer" role="row" id="legacyRows"></div>
+      </div>
+    </aside>
+    <section class="legacy-chat">
+      <header class="box-header-bb4JnP">
+        <strong class="box-header-name-z3_MyF" id="legacyHeader">未选择会话</strong>
+      </header>
+      <div class="chat-content" id="legacyChatContent">
+        <ul class="chat-ul-test" id="legacyMessages"></ul>
+      </div>
+      <div class="chat-editor-X6QnIU">
+        <div class="chat-input-nSWBco" contenteditable="true" id="legacyEditor"></div>
+        <button class="semi-button semi-button-disabled chat-btn" type="button" id="legacySendBtn" disabled><span class="semi-button-content">发送</span></button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const ROW_HEIGHT = 105;
+    const OVERSCAN_ROWS = 2;
+    const TOTAL_CONVERSATIONS = 30;
+    const conversationName = (index) => "会话" + String(index + 1).padStart(2, "0");
+
+    const grid = document.getElementById("legacyGrid");
+    const rows = document.getElementById("legacyRows");
+    const header = document.getElementById("legacyHeader");
+    const messages = document.getElementById("legacyMessages");
+    const editor = document.getElementById("legacyEditor");
+    const sendButton = document.getElementById("legacySendBtn");
+    const outgoingMessages = new Map();
+    let selectedIndex = -1;
+
+    function createRow(index) {
+      const cell = document.createElement("div");
+      cell.className = "legacy-gridcell";
+      cell.setAttribute("role", "gridcell");
+      cell.style.top = index * ROW_HEIGHT + "px";
+      cell.dataset.index = String(index);
+      cell.innerHTML = `
+        <li class="semi-list-item" role="list-item">
+          <div class="semi-list-item-body semi-list-item-body-flex-start">
+            <div class="item-left-DQVRGQ">
+              <img class="semi-avatar-img" src="https://example.invalid/avatar/session-${String(index + 1).padStart(2, "0")}.png" alt="">
+            </div>
+            <div class="semi-list-item-body-main">
+              <div class="item-header-gzp7wB">
+                <span class="item-header-name-eukBdz"></span>
+                <span class="item-header-time-XtnnBd">12:00</span>
+              </div>
+              <div class="item-content-BSDfEh"><span class="text-W2RFz4">最近消息，验证码请勿外传</span></div>
+            </div>
+          </div>
+        </li>`;
+      cell.querySelector(".item-header-name-eukBdz").textContent = conversationName(index);
+      if (index === selectedIndex) {
+        cell.querySelector("li.semi-list-item").classList.add("selected-legacy");
+      }
+      cell.addEventListener("mousedown", () => selectConversation(index));
+      cell.addEventListener("click", () => selectConversation(index));
+      return cell;
+    }
+
+    function render() {
+      const scrollTop = grid.scrollTop;
+      const visibleHeight = grid.clientHeight;
+      const first = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN_ROWS);
+      const last = Math.min(
+        TOTAL_CONVERSATIONS - 1,
+        Math.ceil((scrollTop + visibleHeight) / ROW_HEIGHT) + OVERSCAN_ROWS);
+      rows.style.height = TOTAL_CONVERSATIONS * ROW_HEIGHT + "px";
+      rows.innerHTML = "";
+      for (let index = first; index <= last; index += 1) {
+        rows.appendChild(createRow(index));
+      }
+    }
+
+    function renderMessages() {
+      messages.innerHTML = "";
+      for (const text of outgoingMessages.get(selectedIndex) || []) {
+        const wrapper = document.createElement("li");
+        wrapper.className = "chat-li-test";
+        wrapper.innerHTML = `
+          <div class="box-item-W0TV01 is-me-cb9NAa">
+            <div class="box-item-message-r0L2l6">
+              <pre class="text-prz9K6 text-item-message-zUNhSB"></pre>
+            </div>
+          </div>`;
+        wrapper.querySelector(".text-prz9K6").textContent = text;
+        messages.appendChild(wrapper);
+      }
+    }
+
+    function selectConversation(index) {
+      selectedIndex = index;
+      header.textContent = conversationName(index);
+      for (const li of document.querySelectorAll(".semi-list-item")) {
+        li.classList.remove("selected-legacy");
+      }
+      for (const cell of document.querySelectorAll(".legacy-gridcell")) {
+        const li = cell.querySelector("li.semi-list-item");
+        if (Number(cell.dataset.index) === index && li) {
+          li.classList.add("selected-legacy");
+        }
+      }
+      renderMessages();
+    }
+
+    function syncSendButton() {
+      const hasText = Boolean((editor.innerText || "").trim());
+      sendButton.disabled = !hasText;
+      sendButton.classList.toggle("semi-button-disabled", !hasText);
+    }
+
+    grid.addEventListener("scroll", render);
+    render();
+
+    editor.addEventListener("input", syncSendButton);
+
+    sendButton.addEventListener("click", () => {
+      const text = (editor.innerText || "").trim();
+      if (!text || selectedIndex < 0) {
+        return;
+      }
+      editor.innerHTML = "";
+      syncSendButton();
+      const list = outgoingMessages.get(selectedIndex) || [];
+      list.push(text);
+      outgoingMessages.set(selectedIndex, list);
+      renderMessages();
+    });
+  </script>
+</body>
+</html>

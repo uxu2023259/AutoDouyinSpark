@@ -42,4 +42,17 @@ class BrowserInteractionSourceTest {
     assertFalse(script.contains("data-autospark-human-target"));
     assertFalse(script.contains("--restore-last-session"));
   }
+
+  @Test
+  void keepsTheVisibleBrowserWindowAtItsOwnSize() throws Exception {
+    String source = Files.readString(
+        Path.of("app/src/main/java/com/douyin/autospark/ChatAutomator.java"), StandardCharsets.UTF_8);
+
+    // 固定视口只用于无界面自动化；用户手动打开的窗口不能被程序改尺寸。
+    assertTrue(source.contains("applyViewportPolicy"));
+    assertTrue(source.contains("AUTOMATION_VIEWPORT_WIDTH"));
+    assertTrue(source.contains("if (headless) {"));
+    assertFalse(source.contains("page.setViewportSize(1280, 900)"));
+    assertFalse(source.contains("page.setViewportSize(1280,900)"));
+  }
 }

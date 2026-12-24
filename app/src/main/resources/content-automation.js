@@ -15,8 +15,12 @@ function sleep(ms) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+// 新版 Slate 编辑器会在文本末尾保留零宽空格（U+200B），部分昵称也可能带零宽字符；
+// 这些字符不可见，比较文本前统一剔除，否则真实新版页面会出现"输入内容与预期不一致"。
+const INVISIBLE_CHARS = /[\u200B\u2060\uFEFF]/g;
+
 function normalize(text) {
-  return (text || "").replace(/\s+/g, " ").trim();
+  return String(text || "").replace(INVISIBLE_CHARS, "").replace(/\s+/g, " ").trim();
 }
 
 function normalizeForMatch(text) {
@@ -98,6 +102,61 @@ function textIncludesSend(button) {
   return normalize(button?.textContent).includes("发送");
 }
 
+function overflowAllowsVerticalScroll(element) {
+  const style = window.getComputedStyle(element);
+  const overflowY = (style.overflowY || "").toLowerCase();
+  return overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay" || overflowY === "hidden";
+}
+
+function canScrollVertically(element) {
+  return Boolean(element) && element.scrollHeight > element.clientHeight + 1;
+}
+
+function isPageRoot(element) {
+  return element === document.body || element === document.documentElement;
+}
+
+function isVerticalScrollContainer(element) {
+  return Boolean(element)
+    && !isPageRoot(element)
+    && visible(element)
+    && canScrollVertically(element)
+    && overflowAllowsVerticalScroll(element);
+}
+
+function scrollableAncestorOf(element) {
+  let current = element?.parentElement || null;
+  for (let depth = 0; current && depth < 8; depth += 1, current = current.parentElement) {
+    if (isPageRoot(current)) {
+      return null;
+    }
+    if (isVerticalScrollContainer(current)
+        && current.getBoundingClientRect().left < window.innerWidth * 0.5) {
+      return current;
+    }
+  }
+  return null;
+}
+
+function findScrollableDescendant(element) {
+  const queue = Array.from(element?.children || []);
+  for (let depth = 0; queue.length && depth < 6; depth += 1) {
+    const levelSize = queue.length;
+    for (let index = 0; index < levelSize; index += 1) {
+      const candidate = queue.shift();
+      if (!candidate || isPageRoot(candidate)) {
+        continue;
+      }
+      if (isVerticalScrollContainer(candidate)
+          && candidate.getBoundingClientRect().left < window.innerWidth * 0.5) {
+        return candidate;
+      }
+      queue.push(...Array.from(candidate.children || []));
+    }
+  }
+  return null;
+}
+
 function getClickableConversationItems(selectorTrace) {
   const saasItems = Array.from(document.querySelectorAll("[data-e2e='conversation-item']"))
     .filter((element) => {
@@ -137,17 +196,31 @@ function getClickableConversationItems(selectorTrace) {
 }
 
 function findConversationNameNode(item) {
-  const selectors = [
+  // 前三个选择器是明确的名称节点；后面的是通用回退，必须排除时间、状态、预览等非名称节点。
+  const strictSelectors = [
     ".conversationConversationItemtitle",
     "[class*='item-header-name']",
-    "[class*='author-name']",
-    "strong",
-    "span",
-    "div"
+    "[class*='author-name']"
   ];
-  for (const selector of selectors) {
+  const fallbackSelectors = ["strong", "span", "div"];
+  const nonNameClassHint = /(time|status|badge|avatar|desc|content|hint|unread|mute|emoji|tip|dot|count)/i;
+  const insidePreviewArea = (node) => Boolean(node.closest(
+    "[class*='item-content'], [class*='itemContent'], [class*='item-desc'], [class*='Deschint'], " +
+    "[class*='preview'], [class*='-desc'], [class*='hint']"));
+
+  for (const selector of [...strictSelectors, ...fallbackSelectors]) {
+    const strict = strictSelectors.includes(selector);
     const nodes = Array.from(item.querySelectorAll(selector)).filter(visible);
-    const node = nodes.find((entry) => normalize(entry.textContent).length > 0 && normalize(entry.textContent).length <= 40);
+    const node = nodes.find((entry) => {
+      const text = normalize(entry.textContent);
+      if (!text || text.length > 40) {
+        return false;
+      }
+      if (strict) {
+        return true;
+      }
+      return !nonNameClassHint.test(classNameOf(entry)) && !insidePreviewArea(entry);
+    });
     if (node) {
       return node;
     }
@@ -229,6 +302,15 @@ function getSelectedConversationName(selectorTrace) {
 }
 
 function findConversationList(selectorTrace) {
+  // 会话列表的可滚动的祖先容器才是扫描依据；页面上的 "wrapper" 类名节点往往只负责布局。
+  for (const item of getClickableConversationItems([])) {
+    const scroller = scrollableAncestorOf(item);
+    if (scroller) {
+      selectorTrace.push("conversation-list:item-scroll-parent");
+      return scroller;
+    }
+  }
+
   const saasList = Array.from(document.querySelectorAll(".conversationConversationListwrapper"))
     .find((element) => {
       if (!visible(element)) {
@@ -238,6 +320,15 @@ function findConversationList(selectorTrace) {
       return rect.left < window.innerWidth * 0.5 && rect.height > 100;
     });
   if (saasList) {
+    if (isVerticalScrollContainer(saasList)) {
+      selectorTrace.push("conversation-list:im-saas");
+      return saasList;
+    }
+    const innerScroller = findScrollableDescendant(saasList);
+    if (innerScroller) {
+      selectorTrace.push("conversation-list:im-saas-inner-scroll");
+      return innerScroller;
+    }
     selectorTrace.push("conversation-list:im-saas");
     return saasList;
   }
@@ -428,6 +519,14 @@ function detectSecurityPrompt() {
 
 async function waitForPageReady(selectorTrace) {
   if (!isOnChatPage()) {
+    // 登录失效时页面会被重定向到登录页；此时给出明确的人工处理提示，避免一直空转重试。
+    if (detectLoginRequired()) {
+      return createFailure("LOGIN_REQUIRED", "登录状态已失效，请在浏览器中重新登录抖音创作者中心", {
+        phase: PHASES.PAGE_PROBE,
+        selectorTrace,
+        outcome: "BLOCKED"
+      });
+    }
     return createFailure("NOT_CHAT_PAGE", "当前页面不是聊天页，未执行", {
       phase: PHASES.PAGE_PROBE,
       selectorTrace
@@ -445,13 +544,6 @@ async function waitForPageReady(selectorTrace) {
         securityPrompt
       });
     }
-    if (detectLoginRequired()) {
-      return createFailure("LOGIN_REQUIRED", "登录状态已失效，请在浏览器中重新登录抖音创作者中心", {
-        phase: PHASES.PAGE_PROBE,
-        selectorTrace,
-        outcome: "BLOCKED"
-      });
-    }
     const currentTrace = [];
     const list = findConversationList(currentTrace);
     if (list) {
@@ -466,6 +558,15 @@ async function waitForPageReady(selectorTrace) {
         matchedConversationName: "",
         selectorTrace
       };
+    }
+    // 只有会话列表尚未出现时才用整页文本判断登录态：会话名、私信预览和正文都属于用户内容，
+    // 里面出现"验证码/登录后"之类的字眼不能当成登录失效。
+    if (detectLoginRequired()) {
+      return createFailure("LOGIN_REQUIRED", "登录状态已失效，请在浏览器中重新登录抖音创作者中心", {
+        phase: PHASES.PAGE_PROBE,
+        selectorTrace,
+        outcome: "BLOCKED"
+      });
     }
     await sleep(500);
   }
@@ -583,9 +684,15 @@ async function findTargetConversation(conversation, selectorTrace) {
       selectorTrace
     });
   }
-  const uniqueMatch = expectedIdentity
+  let uniqueMatch = expectedIdentity
     ? scan.matches.find((match) => match.identity === expectedIdentity || match.locatorKey === expectedIdentity)
     : scan.matches.length === 1 ? scan.matches[0] : null;
+  if (!uniqueMatch && scan.matches.length === 1) {
+    // 旧版页面没有稳定会话标识，标识里带着"名称+滚动位置"；新消息把列表重排后位置会变。
+    // 名称在整份列表中唯一时仍然可以安全定位，不因为位置漂移放弃该目标。
+    uniqueMatch = scan.matches[0];
+    selectorTrace.push("target-match:unique-name-fallback");
+  }
   if (!uniqueMatch) {
     return createFailure("TARGET_CHANGED", `目标用户“${target}”的会话标识已变化；未发送`, {
       phase: PHASES.LOCATING_TARGET,
@@ -611,8 +718,13 @@ async function findTargetConversation(conversation, selectorTrace) {
     const identityMatch = expectedIdentity && items.find((item) => (
       item.identity === expectedIdentity || conversationKey(item, list) === expectedIdentity
     ));
-    const match = identityMatch || (!expectedIdentity && items.length === 1 ? items[0] : null);
+    // 与首次扫描保持一致：名称在列表中唯一时，位置标识漂移不影响定位。
+    const uniqueNameMatch = !identityMatch && items.length === 1 ? items[0] : null;
+    const match = identityMatch || uniqueNameMatch;
     if (match) {
+      if (uniqueNameMatch) {
+        selectorTrace.push("target-locate:unique-name-fallback");
+      }
       return {
         ok: true,
         target,
@@ -634,6 +746,127 @@ async function findTargetConversation(conversation, selectorTrace) {
     list.dispatchEvent(new Event("scroll", { bubbles: true }));
     await sleep(500);
   }
+}
+
+function findRenderedRow(conversation, list, selectorTrace) {
+  const target = conversation?.name || conversation?.query || "";
+  const expectedIdentity = conversation?.identity || "";
+  const rows = getClickableConversationItems(selectorTrace)
+    .map((node) => ({ node, name: getConversationName(node), identity: getConversationIdentity(node) }))
+    .filter((row) => row.name && normalizeForMatch(row.name) === normalizeForMatch(target));
+  if (!rows.length) {
+    return null;
+  }
+  if (!expectedIdentity) {
+    return rows.length === 1 ? rows[0] : null;
+  }
+  const byIdentity = rows.find((row) => row.identity === expectedIdentity
+    || conversationKey(row, list) === expectedIdentity);
+  if (byIdentity) {
+    return byIdentity;
+  }
+  // 与 findTargetConversation 一致：名称唯一时允许位置标识漂移。
+  return rows.length === 1 ? rows[0] : null;
+}
+
+function pointerInsideViewport(bounds) {
+  if (!bounds) {
+    return false;
+  }
+  const x = bounds.x + bounds.width / 2;
+  const y = bounds.y + bounds.height / 2;
+  return x >= 1 && y >= 1 && x <= window.innerWidth - 1 && y <= window.innerHeight - 1;
+}
+
+function pointerHitsRow(node, bounds) {
+  if (!node || !bounds || !pointerInsideViewport(bounds)) {
+    return false;
+  }
+  const x = bounds.x + bounds.width / 2;
+  const y = bounds.y + bounds.height / 2;
+  const hit = document.elementFromPoint(x, y);
+  return Boolean(hit) && (hit === node || node.contains(hit));
+}
+
+function describeHitTest(node, bounds) {
+  if (!bounds) {
+    return "无可用坐标";
+  }
+  const x = Math.round(bounds.x + bounds.width / 2);
+  const y = Math.round(bounds.y + bounds.height / 2);
+  const hit = document.elementFromPoint(x, y);
+  const hitText = hit ? `${hit.tagName}.${classNameOf(hit).slice(0, 40)}` : "无元素";
+  return `点击点=(${x},${y})，视口=${window.innerWidth}x${window.innerHeight}，命中=${hitText}`;
+}
+
+async function revealConversationRow(conversation, list, selectorTrace, fallbackNode) {
+  let row = findRenderedRow(conversation, list, selectorTrace);
+  if (!row && fallbackNode && document.contains(fallbackNode)) {
+    // 列表已定位到该行，但按身份重新匹配失败时，仍然使用已定位到的节点。
+    row = {
+      node: fallbackNode,
+      name: getConversationName(fallbackNode),
+      identity: getConversationIdentity(fallbackNode)
+    };
+    selectorTrace.push("target-row:fallback-node");
+  }
+  if (!row) {
+    return { ok: false, reason: "无法在列表中重新定位该行", diagnostic: "行未渲染" };
+  }
+
+  let bounds = elementBounds(row.node);
+  if (!bounds) {
+    return { ok: false, reason: "目标行当前不可见", diagnostic: "行无尺寸" };
+  }
+  if (pointerInsideViewport(bounds) && pointerHitsRow(row.node, bounds)) {
+    return { ok: true, node: row.node, bounds };
+  }
+  const diagnostic = describeHitTest(row.node, bounds);
+
+  // 会话项可能被滚动容器裁剪（在窗口内但不在列表的可视区里），也可能被其它元素挡住：
+  // 这时点击坐标会落在页面其他位置。先把它滚进可视区并重新做命中确认。
+  try {
+    row.node.scrollIntoView({ block: "center", inline: "nearest" });
+  } catch (error) {
+    // 元素已被重绘时继续使用容器滚动兜底。
+  }
+  await sleep(350);
+  row = findRenderedRow(conversation, list, selectorTrace)
+    || (document.contains(row.node) ? row : null);
+  bounds = row ? elementBounds(row.node) : null;
+  if (bounds && pointerInsideViewport(bounds) && pointerHitsRow(row.node, bounds)) {
+    selectorTrace.push("target-row:scrolled-into-view");
+    return { ok: true, node: row.node, bounds };
+  }
+
+  if (row && list && canScrollVertically(list) && bounds) {
+    const listRect = list.getBoundingClientRect();
+    const rowRect = row.node.getBoundingClientRect();
+    const currentScrollTop = list.scrollTop || 0;
+    const centeredScrollTop = Math.max(0, Math.min(
+      list.scrollHeight - list.clientHeight,
+      currentScrollTop + (rowRect.top - listRect.top) - (list.clientHeight - rowRect.height) / 2));
+    if (Math.abs(centeredScrollTop - currentScrollTop) > 1) {
+      list.scrollTop = centeredScrollTop;
+      list.dispatchEvent(new Event("scroll", { bubbles: true }));
+      await sleep(350);
+      row = findRenderedRow(conversation, list, selectorTrace)
+        || (document.contains(row.node) ? row : null);
+      bounds = row ? elementBounds(row.node) : null;
+      if (bounds && pointerInsideViewport(bounds) && pointerHitsRow(row.node, bounds)) {
+        selectorTrace.push("target-row:scrolled-by-container");
+        return { ok: true, node: row.node, bounds };
+      }
+    }
+  }
+
+  // 只要点击坐标落在视口内就允许点击：行内布局、浮层和命中解析差异不应让整份名单无法发送，
+  // 是否真的切换到目标会话仍由 verify-target-switch 判定。
+  if (row && bounds && pointerInsideViewport(bounds)) {
+    selectorTrace.push("target-row:hit-test-inconclusive");
+    return { ok: true, node: row.node, bounds };
+  }
+  return { ok: false, reason: "不在点击位置且无法滚动到可视范围", diagnostic };
 }
 
 function editorText(editor) {
@@ -781,16 +1014,20 @@ async function prepareTarget(input) {
     targetInfo.attemptId = attemptId;
     return targetInfo;
   }
-  const actionBounds = elementBounds(targetInfo.node);
-  if (!actionBounds) {
-    return createFailure("TARGET_BOUNDS_MISSING", "目标会话当前不可见，未执行点击", {
-      phase: PHASES.LOCATING_TARGET,
-      attemptId,
-      selectorTrace
-    });
+  const list = await waitFor(() => findConversationList(selectorTrace), WAIT_TIMEOUT, 300);
+  const revealed = await revealConversationRow(input.target || {}, list, selectorTrace, targetInfo.node);
+  if (!revealed.ok) {
+    return createFailure("TARGET_NOT_IN_VIEW",
+      `目标会话“${targetInfo.matchedConversationName}”${revealed.reason}，未执行点击`
+        + (revealed.diagnostic ? `（${revealed.diagnostic}）` : ""), {
+        phase: PHASES.LOCATING_TARGET,
+        attemptId,
+        selectorTrace
+      });
   }
+  const actionBounds = revealed.bounds;
   sendSessions()[attemptId] = {
-    targetInfo,
+    targetInfo: { ...targetInfo, node: revealed.node },
     conversation: input.target || {},
     messageText: input.settings?.messageText || "",
     actionBounds,

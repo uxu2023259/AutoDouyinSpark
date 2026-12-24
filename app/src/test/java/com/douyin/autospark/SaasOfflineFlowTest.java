@@ -11,12 +11,10 @@ import org.junit.jupiter.api.Test;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -117,17 +115,7 @@ class SaasOfflineFlowTest {
   }
 
   private Path findBundledChrome() throws Exception {
-    Path browsers = Path.of("build", "bundled-browsers");
-    if (!Files.isDirectory(browsers)) {
-      return null;
-    }
-    try (Stream<Path> paths = Files.walk(browsers)) {
-      return paths
-          .filter(Files::isRegularFile)
-          .filter(path -> "chrome.exe".equalsIgnoreCase(path.getFileName().toString()))
-          .findFirst()
-          .orElse(null);
-    }
+    return OfflineBrowserChrome.resolve();
   }
 
   private String readResource(String path) throws Exception {

@@ -125,12 +125,16 @@ public class MainWindow extends JFrame {
     JPanel actions = new JPanel();
     JButton save = primaryButton("保存当前账号");
     JButton login = new JButton("打开登录/聊天页");
+    JButton manualSend = new JButton("立即发送一次");
     save.addActionListener(_event -> saveSelectedAccount());
     login.addActionListener(_event -> selectedRuntime().runner().openBrowserForLogin());
+    manualSend.setToolTipText("以无界面模式立即对名单中每位用户各尝试发送一次，忽略每日发送时间、今日确认状态与重试退避；账号处于人工暂停时不会执行。");
+    manualSend.addActionListener(_event -> runManualSend());
     resumeAutomatic.setEnabled(false);
     resumeAutomatic.setToolTipText("解除安全暂停后，未确认用户会按重试计划继续处理；结果不确定时可能重复发送。");
     resumeAutomatic.addActionListener(_event -> resumeSelectedAccount());
     actions.add(login);
+    actions.add(manualSend);
     actions.add(resumeAutomatic);
     actions.add(save);
     header.add(actions, BorderLayout.EAST);
@@ -330,9 +334,17 @@ public class MainWindow extends JFrame {
 
   private JButton primaryButton(String text) {
     JButton button = new JButton(text);
+    // Windows 主题会忽略 JButton 的自定义背景色，导致白字落白底看不见；
+    // 这里改用基础按钮实现并自行绘制配色，保证任何主题与缩放下文字都清晰可见。
+    button.setUI(new javax.swing.plaf.basic.BasicButtonUI());
+    button.setOpaque(true);
+    button.setContentAreaFilled(true);
+    button.setBorderPainted(false);
     button.setBackground(ACCENT);
     button.setForeground(Color.WHITE);
+    button.setFont(button.getFont().deriveFont(Font.BOLD));
     button.setFocusPainted(false);
+    button.setBorder(BorderFactory.createEmptyBorder(7, 14, 7, 14));
     return button;
   }
 
@@ -512,6 +524,48 @@ public class MainWindow extends JFrame {
       resumeAutomatic.setEnabled(!state.getBlockedReason().isBlank());
     } catch (IOException error) {
       runtimeStatus.setText("运行状态：读取失败");
+    }
+  }
+
+  private void runManualSend() {
+    AccountProfile profile = accountList.getSelectedValue();
+    if (profile == null) {
+      return;
+    }
+    try {
+      AccountRuntime runtime = selectedRuntime();
+      AppConfig config = runtime.store().loadConfig();
+      SendState state = runtime.store().loadState();
+      if (config.getTargets().isEmpty()) {
+        showError("当前账号名单为空。请先在“指定用户”里每行填写一个完整用户名并保存。");
+        return;
+      }
+      if (!state.getBlockedReason().isBlank()) {
+        showError("当前账号处于人工暂停：" + state.getBlockedReason()
+            + "\n请先完成登录或安全验证，再点击“解除人工暂停”，然后重新点击手动发送。");
+        return;
+      }
+      String preview = config.getMessageText().replaceAll("\\s+", " ").trim();
+      if (preview.length() > 40) {
+        preview = preview.substring(0, 40) + "…";
+      }
+      String message = "确认立即执行一次手动发送吗？\n\n"
+          + "· 账号：" + profile.getName() + "\n"
+          + "· 名单：" + config.getTargets().size() + " 位用户，每位各尝试发送一次\n"
+          + "· 使用无界面浏览器；已打开的手动窗口会被关闭\n"
+          + "· 忽略每日发送时间、今日确认状态与重试退避\n"
+          + "· 发送内容：" + preview + "\n\n"
+          + "结果会写入今日记录，可能与今天的自动发送重复。";
+      int answer = JOptionPane.showConfirmDialog(this, message, "立即发送一次",
+          JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
+      if (answer != JOptionPane.OK_OPTION) {
+        return;
+      }
+      logger.info("已收到账号“" + profile.getName() + "”的手动发送请求，将以无界面模式对名单各尝试一次。");
+      runtime.runner().runManualCycleOnce();
+      status.setText("状态：已提交手动发送，请在“实时日志”查看每位用户的结果");
+    } catch (IOException error) {
+      showError("手动发送前读取配置失败：" + error.getMessage());
     }
   }
 

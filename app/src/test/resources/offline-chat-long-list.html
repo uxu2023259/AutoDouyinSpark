@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>新版私信长会话列表离线回归结构</title>
+  <style>
+    html, body { width: 1280px; height: 900px; margin: 0; overflow: hidden; }
+    .im-saas-viewport { display: flex; width: 1280px; height: 900px; }
+    .left { flex: 0 0 360px; width: 360px; padding: 16px; box-sizing: border-box; }
+
+    /* 生产页面的会话列表包装层只负责布局，真正的滚动容器在它内部。 */
+    .conversationConversationListwrapper { width: 328px; height: 680px; overflow: hidden; }
+    .conversationConversationList { width: 328px; height: 680px; overflow-y: auto; position: relative; }
+    .conversationConversationListspacer { position: relative; width: 100%; }
+
+    .conversationConversationItemwrapper {
+      position: absolute;
+      left: 0;
+      display: flex;
+      width: 328px;
+      height: 72px;
+      padding: 10px;
+      box-sizing: border-box;
+    }
+    .conversationConversationItemwrapper.conversationConversationItemcurConversation {
+      background: #f1f1f1;
+    }
+    .conversationConversationItemrowArea1 { flex: 0 0 52px; width: 52px; height: 52px; }
+    .conversationConversationItemrowArea1 img { width: 48px; height: 48px; }
+    .conversationConversationItemrowArea2 { flex: 1; min-width: 0; }
+    .conversationConversationItemtitle { font-size: 14px; line-height: 20px; }
+    .conversationConversationItemDeschintWrapper { font-size: 12px; color: #999; }
+
+    .right { display: flex; flex: 1; min-width: 0; flex-direction: column; position: relative; }
+    .RightPanelHeaderconvHeader { flex: 0 0 72px; height: 72px; }
+    .RightPanelHeadertitle { padding: 24px; font-size: 20px; }
+    .messageMessageListwrapper { flex: 1; height: 600px; overflow-y: auto; }
+    .messageMessageBoxmessageBox { padding: 8px 0; }
+    .messageMessageBoxcontentBox { display: flex; }
+    .messageMessageBoxcontentBox.messageMessageBoxisFromMe { justify-content: flex-end; }
+    .MessageItemTextbubbleContent { max-width: 420px; padding: 8px 12px; background: #eee; }
+
+    .componentsRightPanelinputArea { position: absolute; bottom: 24px; right: 24px; width: 840px; }
+    .messageMsgInputcontainer { display: flex; align-items: flex-end; gap: 8px; }
+    .messageMsgInputinputColumn { flex: 1; border: 1px solid #ddd; }
+    .messageMsgInputinputRow { display: flex; min-height: 52px; }
+    .messageEditorimChatEditorContainer { flex: 1; padding: 14px; }
+    .messageEditorinputArea { min-height: 24px; outline: none; }
+    .messageMsgInputinputAction { display: flex; align-items: center; }
+    .messageMsgInputpublishBtn { width: 36px; height: 36px; cursor: pointer; opacity: .35; }
+    .messageMsgInputpublishBtn.messageMsgInputpublishRedBtn { opacity: 1; }
+  </style>
+</head>
+<body>
+  <main class="im-saas-viewport">
+    <section class="left">
+      <div class="conversationConversationListwrapper">
+        <div class="conversationConversationList" id="conversationList">
+          <div class="conversationConversationListspacer" id="conversationSpacer"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="right">
+      <header class="RightPanelHeaderconvHeader">
+        <div class="RightPanelHeadertitle" id="chatTitle">未选择会话</div>
+      </header>
+
+      <div class="messageMessageListwrapper" id="messageList"></div>
+
+      <div class="componentsRightPanelinputArea">
+        <div class="messageMsgInputcontainer" data-e2e="msg-input">
+          <div class="messageMsgInputinputColumn">
+            <div class="messageMsgInputinputRow">
+              <div class="messageEditorimChatEditorContainer" data-apm-action="editor">
+                <div class="messageEditorinputArea">
+                  <div class="ace-editor zoneId-0" data-slate-editor="true" contenteditable="true"></div>
+                </div>
+              </div>
+              <div class="messageMsgInputinputAction">
+                <svg class="messageMsgInputpublishBtn e2e-send-msg-btn" viewBox="0 0 36 36"></svg>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const ROW_HEIGHT = 72;
+    const OVERSCAN_ROWS = 3;
+    const TOTAL_CONVERSATIONS = 30;
+    const conversationName = (index) => "会话" + String(index + 1).padStart(2, "0");
+
+    const scroller = document.getElementById("conversationList");
+    const spacer = document.getElementById("conversationSpacer");
+    const chatTitle = document.getElementById("chatTitle");
+    const messageList = document.getElementById("messageList");
+    const editor = document.querySelector("[data-e2e='msg-input'] [contenteditable='true']");
+    const sendButton = document.querySelector(".messageMsgInputpublishBtn");
+    const outgoingMessages = new Map();
+    const order = Array.from({ length: TOTAL_CONVERSATIONS }, (_, index) => index);
+    let selectedIndex = -1;
+    let avatarsHidden = false;
+
+    // 供离线回归测试使用的确定性页面操作；真实页面没有这些钩子。
+    window.__autosparkTest = {
+      hideAvatars() {
+        avatarsHidden = true;
+        render();
+      },
+      moveConversationToTop(conversationIndex) {
+        const position = order.indexOf(conversationIndex);
+        if (position > 0) {
+          order.splice(position, 1);
+          order.unshift(conversationIndex);
+          render();
+        }
+      },
+      addCoveringOverlay() {
+        const overlay = document.createElement("div");
+        overlay.id = "testCoveringOverlay";
+        overlay.style.cssText = "position:fixed;left:0;top:0;right:0;bottom:0;z-index:9999;background:rgba(0,0,0,0.01)";
+        document.body.appendChild(overlay);
+      }
+    };
+
+    function createRow(position) {
+      const index = order[position];
+      const row = document.createElement("div");
+      row.className = "conversationConversationItemwrapper";
+      row.setAttribute("data-e2e", "conversation-item");
+      row.style.top = position * ROW_HEIGHT + "px";
+      row.dataset.index = String(index);
+      const avatarSource = avatarsHidden
+        ? ""
+        : `https://example.invalid/avatar/session-${String(index + 1).padStart(2, "0")}.png`;
+      row.innerHTML = `
+        <div class="conversationConversationItemrowArea1">
+          <div class="commonIMAvataravatarContainer">
+            <img src="${avatarSource}" alt="">
+          </div>
+        </div>
+        <div class="conversationConversationItemrowArea2">
+          <div class="conversationConversationItemtitleWrapper">
+            <div class="conversationConversationItemtitle"></div>
+          </div>
+          <div class="conversationConversationItemDeschintWrapper">最近消息，验证码请勿外传</div>
+        </div>`;
+      row.querySelector(".conversationConversationItemtitle").textContent = conversationName(index);
+      if (index === selectedIndex) {
+        row.classList.add("conversationConversationItemcurConversation");
+      }
+      row.addEventListener("mousedown", () => selectConversation(index));
+      row.addEventListener("click", () => selectConversation(index));
+      return row;
+    }
+
+    function render() {
+      const scrollTop = scroller.scrollTop;
+      const visibleHeight = scroller.clientHeight;
+      const first = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN_ROWS);
+      const last = Math.min(
+        TOTAL_CONVERSATIONS - 1,
+        Math.ceil((scrollTop + visibleHeight) / ROW_HEIGHT) + OVERSCAN_ROWS);
+      spacer.style.height = TOTAL_CONVERSATIONS * ROW_HEIGHT + "px";
+      spacer.innerHTML = "";
+      for (let position = first; position <= last; position += 1) {
+        spacer.appendChild(createRow(position));
+      }
+    }
+
+    function renderMessages(index) {
+      messageList.innerHTML = "";
+      const messages = outgoingMessages.get(index) || [];
+      for (const text of messages) {
+        const box = document.createElement("div");
+        box.className = "messageMessageBoxmessageBox";
+        box.innerHTML = `
+          <div class="messageMessageBoxcontentBox messageMessageBoxisFromMe">
+            <div class="MessageItemTextcontainer MessageItemTextisFromMe">
+              <div class="MessageItemTextbubbleContent">
+                <div class="MessageItemTextbubbleTextContent"></div>
+              </div>
+            </div>
+          </div>`;
+        box.querySelector(".MessageItemTextbubbleTextContent").textContent = text;
+        messageList.appendChild(box);
+      }
+    }
+
+    function selectConversation(index) {
+      selectedIndex = index;
+      chatTitle.textContent = conversationName(index);
+      for (const row of document.querySelectorAll("[data-e2e='conversation-item']")) {
+        row.classList.toggle(
+          "conversationConversationItemcurConversation",
+          Number(row.dataset.index) === index);
+      }
+      renderMessages(index);
+    }
+
+    scroller.addEventListener("scroll", render);
+    render();
+
+    editor.addEventListener("input", () => {
+      const hasText = Boolean((editor.innerText || editor.textContent || "").trim());
+      sendButton.classList.toggle("messageMsgInputpublishRedBtn", hasText);
+    });
+
+    sendButton.addEventListener("click", () => {
+      const text = (editor.innerText || editor.textContent || "").trim();
+      if (!text || selectedIndex < 0) {
+        return;
+      }
+      editor.innerHTML = "";
+      sendButton.classList.remove("messageMsgInputpublishRedBtn");
+      const messages = outgoingMessages.get(selectedIndex) || [];
+      messages.push(text);
+      outgoingMessages.set(selectedIndex, messages);
+      renderMessages(selectedIndex);
+    });
+  </script>
+</body>
+</html>

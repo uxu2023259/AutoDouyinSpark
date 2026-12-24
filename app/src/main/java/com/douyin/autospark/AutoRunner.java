@@ -2,7 +2,9 @@ package awa.uxu.douyin.autospark;
 
 import java.io.IOException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -17,6 +19,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class AutoRunner implements AutoCloseable {
+  private static final Duration BROWSER_WARM_WINDOW = Duration.ofMinutes(5);
+  private static final java.time.format.DateTimeFormatter RETRY_TIME_FORMAT =
+      java.time.format.DateTimeFormatter.ofPattern("HH:mm");
   private final ConfigStore store;
   private final ChatAutomator automator;
   private final ChineseLogger logger;
@@ -26,6 +31,7 @@ public class AutoRunner implements AutoCloseable {
   private final AtomicBoolean running = new AtomicBoolean(false);
   private final AtomicBoolean cycleQueued = new AtomicBoolean(false);
   private final AtomicBoolean loginMaintenanceQueued = new AtomicBoolean(false);
+  private final AtomicBoolean loginWindowRequested = new AtomicBoolean(false);
   private final Deque<TaskResult> recentResults = new ArrayDeque<>();
 
   public AutoRunner(ConfigStore store, ChatAutomator automator, ChineseLogger logger) {
@@ -68,9 +74,14 @@ public class AutoRunner implements AutoCloseable {
   }
 
   public void openBrowserForLogin() {
-    logger.info("已收到打开登录/聊天页请求，正在启动内置浏览器，请稍候。");
+    boolean busy = running.get();
+    // 先登记请求：正在处理名单的循环会在当前用户处理完后立即让出，不再继续后面的用户。
+    loginWindowRequested.set(true);
+    logger.info("已收到打开登录/聊天页请求，正在启动内置浏览器，请稍候。"
+        + (busy ? "当前名单处理会在手上这位用户结束后立即让出（通常十几秒内），随后打开登录窗口。" : ""));
     worker.submit(() -> {
       try {
+        loginWindowRequested.set(false);
         if (!DesktopSession.isInteractiveDesktopAvailable()) {
           logger.warn("当前没有可交互桌面会话，无法打开登录窗口；后台自动任务仍会使用无界面浏览器运行。");
           return;
@@ -80,13 +91,112 @@ public class AutoRunner implements AutoCloseable {
         logger.warn(error.getMessage());
       } catch (RuntimeException error) {
         logger.exception("打开浏览器失败", error);
+      } finally {
+        loginWindowRequested.set(false);
       }
     });
+  }
+
+  boolean isLoginWindowRequested() {
+    return loginWindowRequested.get();
   }
 
   public List<TaskResult> recentResults() {
     synchronized (recentResults) {
       return new ArrayList<>(recentResults);
+    }
+  }
+
+  /**
+   * 手动发送一次：强制无界面模式，对名单中每位用户各尝试一次。
+   *
+   * <p>豁免的限制：每日发送时间、今日已确认状态、重试退避。<br>
+   * 不豁免的限制：账号处于人工暂停（登录失效/安全验证/资料被占用）时拒绝执行，
+   * 因为此时发送大概率失败并可能加重风控。</p>
+   */
+  public void runManualCycleOnce() {
+    worker.submit(() -> {
+      try {
+        runManualCycle();
+      } catch (Exception error) {
+        logger.exception("手动发送任务中断", error);
+      }
+    });
+  }
+
+  void runManualCycle() {
+    if (!running.compareAndSet(false, true)) {
+      logger.warn("当前正在处理名单，本次手动发送未执行；请等当前任务结束再点一次。");
+      return;
+    }
+    AppConfig config = null;
+    try {
+      config = store.loadConfig();
+      SendState state = store.loadState();
+      if (state.rollOverIfNeeded(planner.now().toLocalDate())) {
+        store.saveState(state);
+      }
+      if (config.getTargets().isEmpty()) {
+        logger.warn("手动发送未执行：名单为空，请先填写指定用户并保存。");
+        return;
+      }
+      if (!state.getBlockedReason().isBlank()) {
+        logger.warn("手动发送未执行：账号处于人工暂停（" + state.getBlockedReason()
+            + "）。请先登录或完成验证，再点击“解除人工暂停”。");
+        return;
+      }
+      if (!config.isEnabled()) {
+        logger.info("当前账号的每日自动发送已停用；本次手动发送仍按点击执行一次。");
+      }
+      logger.info("开始手动发送：以无界面模式对名单 " + config.getTargets().size()
+          + " 位用户各尝试一次，忽略每日发送时间、今日确认状态与重试退避。");
+      automator.enterManualHeadlessRun();
+      for (String target : config.getTargets()) {
+        if (loginWindowRequested.get()) {
+          logger.info("收到打开登录/聊天页请求，本次手动发送提前结束；剩余用户保持待确认，即将打开登录窗口。");
+          break;
+        }
+        state = store.loadState();
+        if (state.rollOverIfNeeded(planner.now().toLocalDate())) {
+          store.saveState(state);
+        }
+        if (!state.getBlockedReason().isBlank()) {
+          break;
+        }
+        state.beginAttempt(target, planner.now());
+        store.saveState(state);
+        TaskResult result = processTarget(config, target);
+        addRecent(result);
+        state = store.loadState();
+        if (result.isSkipped()) {
+          logger.info("收到打开登录/聊天页请求，已中止用户“" + target + "”的发送准备；该用户保持待确认，即将打开登录窗口。");
+          break;
+        }
+        String resultStatus = resultStatus(result);
+        if (result.isBlocked() || isAccountLevelBlock(result.getErrorCode())) {
+          resultStatus = "PAUSED";
+          String reason = nonEmpty(result.getSecurityPrompt(), result.getReason(), result.getErrorDetail(), "页面需要人工处理");
+          state.setBlockedReason(reason);
+        }
+        state.recordResult(target, resultStatus, resultDetail(result), planner.now());
+        store.saveState(state);
+        logTargetResult(target, result, resultStatus, state);
+        if ("PAUSED".equals(resultStatus)) {
+          break;
+        }
+      }
+      state = store.loadState();
+      logDailySummary(config, state, !state.getBlockedReason().isBlank());
+    } catch (Exception error) {
+      logger.exception("手动发送任务中断", error);
+    } finally {
+      automator.exitManualHeadlessRun();
+      try {
+        releaseBrowserAfterCycle();
+      } catch (RuntimeException error) {
+        logger.warn("关闭手动发送浏览器时遇到问题：" + error.getMessage());
+      }
+      running.set(false);
     }
   }
 
@@ -106,6 +216,7 @@ public class AutoRunner implements AutoCloseable {
         store.saveState(state);
       }
       if (!config.isEnabled() || !state.getBlockedReason().isBlank()) return;
+      if (loginWindowRequested.get()) return;
       if (!planner.pendingTargets(config, state).isEmpty()) queueDailyCycle();
     } catch (Exception error) {
       logger.exception("每日发送计划检查失败", error);
@@ -151,6 +262,10 @@ public class AutoRunner implements AutoCloseable {
           + " 位，本轮待确认 " + pending.size() + " 位。");
       LocalDate runDate = planner.now().toLocalDate();
       for (String target : pending) {
+        if (loginWindowRequested.get()) {
+          logger.info("收到打开登录/聊天页请求，本轮名单处理提前结束；剩余用户保持待确认，即将打开登录窗口。");
+          break;
+        }
         if (!planner.now().toLocalDate().equals(runDate)) {
           logger.info("当前发送跨过本地午夜，今日任务停止；新的一天会在设定时间重新处理名单。");
           break;
@@ -171,6 +286,10 @@ public class AutoRunner implements AutoCloseable {
         TaskResult result = processTarget(config, target);
         addRecent(result);
         state = store.loadState();
+        if (result.isSkipped()) {
+          logger.info("收到打开登录/聊天页请求，已中止用户“" + target + "”的发送准备；该用户保持待确认，即将打开登录窗口。");
+          break;
+        }
         String resultStatus = resultStatus(result);
         if (result.isBlocked() || isAccountLevelBlock(result.getErrorCode())) {
           resultStatus = "PAUSED";
@@ -194,12 +313,69 @@ public class AutoRunner implements AutoCloseable {
       }
     } finally {
       try {
-        automator.closeAfterAutomaticCycle();
+        releaseBrowserAfterCycle();
       } catch (RuntimeException error) {
         logger.warn("关闭每日自动化浏览器时遇到问题：" + error.getMessage());
       }
       running.set(false);
     }
+  }
+
+  /**
+   * 名单处理结束后决定关闭还是保留自动化浏览器。
+   *
+   * <p>关闭后下一次重试需要重新启动 Chromium 并重新加载页面，单次冷启动约 3 秒挂钟时间和数秒 CPU；
+   * 若下一次重试就在最近几分钟内，保留浏览器更省资源。没确认完的目标最终仍会关闭浏览器。</p>
+   */
+  private void releaseBrowserAfterCycle() {
+    AppConfig config;
+    SendState state;
+    try {
+      config = store.loadConfig();
+      state = store.loadState();
+    } catch (Exception error) {
+      automator.closeAfterAutomaticCycle();
+      return;
+    }
+    if (shouldKeepBrowserWarm(config, state)) {
+      String next = planner.nextAttemptAt(nextPendingTarget(config, state), state)
+          .format(RETRY_TIME_FORMAT);
+      logger.info("下一次尝试预计在 " + next + " 前，保留当前自动化浏览器以避免重复冷启动；"
+          + "待确认目标全部处理完或间隔变长后会自动关闭。");
+      return;
+    }
+    automator.closeAfterAutomaticCycle();
+  }
+
+  boolean shouldKeepBrowserWarm(AppConfig config, SendState state) {
+    if (!config.isEnabled() || !state.getBlockedReason().isBlank() || config.getTargets().isEmpty()) {
+      return false;
+    }
+    if (state.hasConfirmedAll(config.getTargets())) {
+      return false;
+    }
+    String nextPending = nextPendingTarget(config, state);
+    if (nextPending == null) {
+      return false;
+    }
+    LocalDateTime nextAttempt = planner.nextAttemptAt(nextPending, state);
+    return !Duration.between(planner.now(), nextAttempt).minus(BROWSER_WARM_WINDOW).isPositive();
+  }
+
+  private String nextPendingTarget(AppConfig config, SendState state) {
+    String next = null;
+    LocalDateTime earliest = null;
+    for (String target : config.getTargets()) {
+      if (state.isConfirmed(target)) {
+        continue;
+      }
+      LocalDateTime attempt = planner.nextAttemptAt(target, state);
+      if (earliest == null || attempt.isBefore(earliest)) {
+        earliest = attempt;
+        next = target;
+      }
+    }
+    return next;
   }
 
   private TaskResult processTarget(AppConfig config, String target) {
@@ -225,6 +401,10 @@ public class AutoRunner implements AutoCloseable {
     TaskResult firstUnconfirmed = null;
     TaskResult lastConfirmed = null;
     for (ConversationTarget conversation : matches) {
+      if (loginWindowRequested.get()) {
+        // 用户要打开登录窗口：不要再开始一次可能耗时数十秒的发送流程，先把窗口让出来。
+        return TaskResult.skipped(target, "已收到打开登录/聊天页请求，暂停发送以便尽快打开登录窗口");
+      }
       try {
         TaskResult result = automator.sendMessage(config, conversation, taskId("发送消息"));
         if (result.isBlocked() || isAccountLevelBlock(result.getErrorCode())) {
